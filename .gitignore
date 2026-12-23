@@ -13,6 +13,7 @@ AGENTS.md
 /tools/src/
 /tools/sdk/
 /tools/prefix/
+/tools/local-deps/
 /boot/edk2-msm8998/
 /boot/edk2-sdm845/
 **/build/
