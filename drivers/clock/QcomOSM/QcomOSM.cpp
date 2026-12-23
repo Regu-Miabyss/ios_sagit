@@ -139,6 +139,25 @@ void QcomOSM::startPolicy()
         setProperty("CPUAutomaticPerformanceAvailable",false);return;
     }
     fPolicy=policy;
+    if (counts[0] && counts[1]) {
+        const unsigned order=(clusterIDs[0]>clusterIDs[1] ? clusterIDs[0] : clusterIDs[1])+1;
+        if (order==2) {
+            sched_clutch_edge edges[4]={};
+            bool changes[4]={};
+            const unsigned eToP=clusterIDs[0]*2+clusterIDs[1];
+            const unsigned pToE=clusterIDs[1]*2+clusterIDs[0];
+            edges[eToP].sce_migration_allowed=1;
+            edges[eToP].sce_steal_allowed=1;
+            edges[eToP].sce_migration_weight=0;
+            changes[eToP]=true;
+            edges[pToE].sce_migration_allowed=1;
+            edges[pToE].sce_steal_allowed=1;
+            edges[pToE].sce_migration_weight=64;
+            changes[pToE]=true;
+            sched_perfcontrol_edge_matrix_set(edges,changes,0,order);
+            setProperty("CPUEdgeEPBalanced",true);
+        }
+    }
     setProperty("CPUAutomaticPerformanceAvailable",true);
     setProperty("CPUPerformancePolicy","XNU-perfcontrol-load-QoS");
     setProperty("CPUPerformanceSamplingPeriodUS",5000,32);

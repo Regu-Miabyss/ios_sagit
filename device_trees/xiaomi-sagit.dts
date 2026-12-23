@@ -45,6 +45,10 @@
                        00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
                        00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
                        00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00];
+        // Provide locally administered MAC data so libMobileGestalt does not
+        // stall waiting on an IONetworkController when WLAN is not attached.
+        mac-address-wifi0 = [02 00 00 00 00 01];
+        mac-address-bluetooth0 = [02 00 00 00 00 02];
         // Image4 needs this container; authenticated manifest data is absent.
         manifest-properties {};
         memory-map {

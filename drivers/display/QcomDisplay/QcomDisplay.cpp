@@ -1,4 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
+#define PE_arm_debug_panic_hook QcomDisplay_PE_arm_debug_panic_hook_const
+#include <pexpert/pexpert.h>
+#undef PE_arm_debug_panic_hook
+extern "C" void (*PE_arm_debug_panic_hook)(const char *str);
 #include "QcomDisplay.h"
 #include "QcomDisplayMapper.h"
 #include "DisplaySMMU.h"
@@ -12,7 +16,6 @@
 #include <libkern/c++/OSBoolean.h>
 #include <IOKit/IOUserClient.h>
 #include <kern/task.h>
-#include <pexpert/pexpert.h>
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 
@@ -23,6 +26,49 @@
 #define DISPLAY_NATIVE_LOG(...) do { if (nativeTraceEnabled) kprintf(__VA_ARGS__); else IOLog(__VA_ARGS__); } while (false)
 OSDefineMetaClassAndStructors(QcomDisplay, super);
 static bool number(OSDictionary *, const char *, UInt64, unsigned);
+
+struct PanicDisplayRegisters {
+    volatile uint8_t *base;
+    uint32_t read(uint32_t offset) const {
+        uint32_t value = *reinterpret_cast<volatile uint32_t *>(base + offset);
+        __asm__ volatile("dmb oshld" ::: "memory");
+        return value;
+    }
+    void write(uint32_t offset, uint32_t value) {
+        __asm__ volatile("dmb oshst" ::: "memory");
+        *reinterpret_cast<volatile uint32_t *>(base + offset) = value;
+        __asm__ volatile("dsb oshst" ::: "memory");
+    }
+};
+
+static struct {
+    volatile uint8_t *base;
+    uint32_t pingPong, height, source, flush, rowBytes;
+    uint64_t scanoutAddr;
+    Display::CommandTransferState saved;
+    void (*prevHook)(const char *);
+    bool installed;
+    uint32_t restored;
+} gPanicDisplay = {};
+
+static void qcomDisplayPanicHook(const char *str) {
+    if (gPanicDisplay.prevHook) gPanicDisplay.prevHook(str);
+    auto *base = __atomic_load_n(&gPanicDisplay.base, __ATOMIC_ACQUIRE);
+    if (!base || __atomic_exchange_n(&gPanicDisplay.restored, 1, __ATOMIC_ACQ_REL) != 0) return;
+    PanicDisplayRegisters panicRegs{base};
+    Display::CommandTransfer<PanicDisplayRegisters> transfer(panicRegs, gPanicDisplay.pingPong, gPanicDisplay.height);
+    auto delayUs = [](unsigned us) {
+        uint64_t freq = 0, start = 0, now = 0;
+        __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+        __asm__ volatile("mrs %0, cntvct_el0" : "=r"(start));
+        const uint64_t ticks = (freq * us) / 1000000ULL;
+        do {
+            __asm__ volatile("yield; mrs %0, cntvct_el0" : "=r"(now));
+        } while (now - start < ticks);
+    };
+    transfer.restoreAutoRefresh(gPanicDisplay.saved, gPanicDisplay.source, gPanicDisplay.flush,
+        gPanicDisplay.scanoutAddr, gPanicDisplay.rowBytes, delayUs);
+}
 
 static bool takeDiagnostic(UInt32 &count, UInt32 limit = 4) {
     UInt32 previous = __atomic_load_n(&count, __ATOMIC_RELAXED);
@@ -241,6 +287,7 @@ bool QcomDisplay::start_hardware() {
     timerAdded = true;
     if (contract.commandMode()) {
         Display::CommandTransfer<Registers> transfer(regs,contract.pingPong,mode.height);
+        const auto savedPP = transfer.capture();
         if (!transfer.adopt([](unsigned us){IODelay(us);})) {
             IOLog("QcomDisplay: firmware command transfer did not drain; native scanout disabled\n");
             return false;
@@ -250,6 +297,22 @@ bool QcomDisplay::start_hardware() {
         setProperty("DisplayCommandSingleTransfer",true);
         if (scanoutCaptureEnabled)
             kprintf("QcomDisplay: command single-transfer enabled pp=%u auto=0 tear=1 drained=1\n",contract.pingPong);
+        // Single-transfer mode disables panel auto-refresh, which leaves panic
+        // writes to the boot framebuffer invisible. Restore auto-refresh on panic.
+        gPanicDisplay.pingPong = contract.pingPong;
+        gPanicDisplay.height = mode.height;
+        gPanicDisplay.source = contract.source == 0 ? 0x4000 : 0x24000;
+        gPanicDisplay.flush = contract.source == 0 ? 1u : (1u << 11);
+        gPanicDisplay.rowBytes = mode.rowBytes;
+        gPanicDisplay.scanoutAddr = scanoutDeviceAddress;
+        gPanicDisplay.saved = savedPP;
+        __atomic_store_n(&gPanicDisplay.restored, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gPanicDisplay.base, regs.base, __ATOMIC_RELEASE);
+        if (!gPanicDisplay.installed) {
+            gPanicDisplay.prevHook = PE_arm_debug_panic_hook;
+            PE_arm_debug_panic_hook = qcomDisplayPanicHook;
+            gPanicDisplay.installed = true;
+        }
     }
     if (directRequested && !displayMapper) {
         ownedMapper = QcomDisplayMapper::create(this, getProvider(), mode, scanoutDeviceAddress);
@@ -1390,6 +1453,11 @@ bool QcomDisplay::publishDisplayProperties() {
 }
 
 void QcomDisplay::stop_hardware_gated() {
+    __atomic_store_n(&gPanicDisplay.base, nullptr, __ATOMIC_RELEASE);
+    if (gPanicDisplay.installed && PE_arm_debug_panic_hook == qcomDisplayPanicHook) {
+        PE_arm_debug_panic_hook = gPanicDisplay.prevHook;
+        gPanicDisplay.installed = false;
+    }
     if (resourcesReady && backlightClaimed) backlightRequest(DisplayBacklight::SetPower, 0);
     displayVisible = false;
     resourcesReady = false;
@@ -1414,6 +1482,11 @@ void QcomDisplay::displayMapperFault() {
     setProperty("DisplayDirectScanoutQuarantined", true);
 }
 void QcomDisplay::releaseResources() {
+    __atomic_store_n(&gPanicDisplay.base, nullptr, __ATOMIC_RELEASE);
+    if (gPanicDisplay.installed && PE_arm_debug_panic_hook == qcomDisplayPanicHook) {
+        PE_arm_debug_panic_hook = gPanicDisplay.prevHook;
+        gPanicDisplay.installed = false;
+    }
     stopPowerManagement();
     resourcesReady = false;
     IOWorkLoop *loop = frameworkLoop;

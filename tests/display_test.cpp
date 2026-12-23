@@ -116,6 +116,7 @@ static void testCommandTransfer() {
         r.values[pp+0x30]=0x80000001;r.values[pp+0x2c]=700;
         r.values[0x101c]=1;
         Display::CommandTransfer<CommandRegisters> transfer(r,0,1920);
+        const auto saved=transfer.capture();
         assert(!transfer.idle());
         unsigned delays=0;
         assert(transfer.adopt([&](unsigned us) {
@@ -133,6 +134,15 @@ static void testCommandTransfer() {
         r.values[0x101c]=0;r.values[pp+0x2c]=1;assert(!transfer.idle());
         r.values[pp+0x2c]=0;assert(transfer.idle());
         r.values[pp+0x30]=0x80000001;assert(!transfer.idle());
+        // Verify panic auto-refresh restoration resets scanout pipe and PP state.
+        r.values[0x4014]=0xdead0000;r.values[0x4024]=0x10002000;r.values[0x101c]=1;
+        unsigned restoreDelays=0;
+        transfer.restoreAutoRefresh(saved,0x4000,1u,0x9d400000,4320,[&](unsigned us){
+            assert(us==100);if(++restoreDelays==2)r.values[0x101c]=0;
+        });
+        assert(restoreDelays==2 && r.values[pp+0x30]==0x80000001 && r.values[pp+0x1c]==5);
+        assert(r.values[0x4014]==0x9d400000 && r.values[0x4024]==(0x10000000u|4320u));
+        assert(r.values[0x1018]==(1u|(1u<<17)) && r.values[0x101c]==1);
     }
     for (bool ignored : {false,true}) {
         CommandRegisters r;r.values[pp+4]=0x1800a6;r.values[pp+0x30]=0x80000001;

@@ -104,18 +104,21 @@ int bridge_ufs_prepare(EFI_BOOT_SERVICES *bs,void *apple_tree) {
     for(UINTN i=0;i<count;i++) {
         EFI_BLOCK_IO_PROTOCOL *b=0;
         if(EFI_ERROR(bs->HandleProtocol(handles[i],&bg,(void **)&b)) || !b || !b->Media || b->Media->LogicalPartition)continue;
-        if(b->Media->BlockSize!=4096 || b->Media->LastBlock!=13895679)continue;
+        if(b->Media->BlockSize!=4096 || b->Media->LastBlock<34)continue;
         if(EFI_ERROR(b->FlushBlocks(b)) || EFI_ERROR(b->ReadBlocks(b,b->Media->MediaId,1,4096,area+16384)))continue;
-        // Exact GPT disk identity, not merely a coincidentally matching capacity.
-        const unsigned char id[]={0x32,0x1b,0x10,0x98,0xe2,0xbb,0xf2,0x4b,0xa0,0x6e,0x2b,0xb3,0x3d,0,0x0c,0x20};
-        int equal=1;for(unsigned j=0;j<16;j++)if(area[16384+56+j]!=id[j])equal=0;
+        // Identify the UFS LUN containing the GPT ios-apfs partition without
+        // binding to a single phone's random disk or partition UUID.
+        const unsigned char gpt_sig[]={'E','F','I',' ','P','A','R','T'};
+        int equal=1;for(unsigned j=0;j<8;j++)if(area[16384+j]!=gpt_sig[j])equal=0;
         if(!equal)continue;
         uint64_t table_lba;memcpy(&table_lba,area+16384+72,8);
         if(table_lba!=2 || EFI_ERROR(b->ReadBlocks(b,b->Media->MediaId,table_lba,4096,area+20480)))continue;
-        const unsigned char partition_id[]={0x4d,0xf0,0xa2,0x1a,0x40,0xe4,0x33,0x46,0xb4,0x55,0xce,0xb4,0x54,0xf3,0x43,0x1e};
+        const unsigned char apfs_type[]={0xef,0x57,0x34,0x7c,0x00,0x00,0xaa,0x11,0xaa,0x11,0x00,0x30,0x65,0x43,0xec,0xac};
+        const unsigned char apfs_name[]={'i',0,'o',0,'s',0,'-',0,'a',0,'p',0,'f',0,'s',0,0,0};
         for(unsigned entry=0;entry<32;entry++) {
             unsigned char *p=area+20480+entry*128;
-            equal=1;for(unsigned j=0;j<16;j++)if(p[16+j]!=partition_id[j])equal=0;
+            equal=1;for(unsigned j=0;j<16;j++)if(p[j]!=apfs_type[j])equal=0;
+            if(equal)for(unsigned j=0;j<sizeof(apfs_name);j++)if(p[56+j]!=apfs_name[j])equal=0;
             if(equal) {memcpy(&apfs_lba,p+32,8);break;}
         }
         if(!apfs_lba)continue;
